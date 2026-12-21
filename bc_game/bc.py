@@ -11,6 +11,18 @@ bc.py — 多人幾A幾B網路對戰系統（BC/1.0）
 只使用 Python 3.10 以上的標準函式庫。
 AI 的 LLM 模式走 OpenAI 相容的 /v1/chat/completions，可接 Ollama、LM Studio、vLLM 等本機模型
 或任何相容的雲端服務；連不上或回應不合格時會自動退回候選集合演算法，照樣可以玩。
+
+程式結構（由上而下）：
+  1. 共用工具      score / make_commit / encode / decode / compute_ranking …（三種角色都會用到）
+  2. 伺服器        ProtocolError、Conn（一條連線）、Player（一位玩家）、Server（asyncio 主迴圈與遊戲流程）
+  3. 客戶端共用    Link（阻塞式 socket，一次讀寫一行 JSON）、hello()
+  4. AI 代理人     候選集合演算法（開局表 + most-parts 搜尋）、LLMGuesser（OpenAI 相容 API）、AI
+  5. 人類客戶端    Human（背景執行緒收訊息、主執行緒讀鍵盤）
+  6. 命令列        llm_config.json 讀取、argparse 參數、main()
+
+BC/1.0 協定重點：TCP 上每則訊息是一行 UTF-8 JSON 物件（LF 結尾、單行 ≤ 4096 位元組），
+一定有 "type" 欄位。開局時每位玩家只送 SHA-256 承諾值，伺服器從頭到尾不知道任何人的秘密；
+終局（或被猜中）時才揭示 secret 與 salt，由伺服器與其他玩家驗證承諾值與每一筆回報是否誠實。
 """
 import argparse
 import asyncio
@@ -29,8 +41,9 @@ import unicodedata
 import urllib.error
 import urllib.request
 
-PROTOCOL = "BC/1.0"
-SOFTWARE = "BC-basic/1.0"
+# ---- 協定常數與資源上限（伺服器用來抵擋惡意或異常的客戶端）----
+PROTOCOL = "BC/1.0"            # HELLO / WELCOME 中交換的協定版本字串
+SOFTWARE = "BC-basic/1.0"      # 本程式的軟體名稱（HELLO 的 software、WELCOME 的 server 欄位）
 MAX_LINE = 4096                # 單行（不含結尾 LF）最多 4096 位元組
 HELLO_TIMEOUT = 10.0           # 連線後 10 秒內必須送 HELLO
 MAX_ERRORS = 20                # 單一連線錯誤累計超過 20 次即斷線
@@ -44,13 +57,19 @@ ALL_NUMBERS = ["".join(p) for p in itertools.permutations("0123456789", 4)]   # 
 # 共用工具
 # ===========================================================================
 def score(guess, secret):
-    """回傳 (A, B)：A 為數字與位置都對，B 為數字對但位置錯。"""
+    """回傳 (A, B)：A 為數字與位置都對，B 為數字對但位置錯。
+
+    兩組數字的交集大小 = A + B，因此 B = 交集大小 − A。
+    例：score("1234", "1325") → (1, 2)。"""
     a = sum(g == s for g, s in zip(guess, secret))
     return a, len(set(guess) & set(secret)) - a
 
 
 def make_commit(secret, salt):
-    """承諾值 = SHA-256(secret + ":" + salt) 的 64 位小寫十六進位。"""
+    """承諾值 = SHA-256(secret + ":" + salt) 的 64 位小寫十六進位。
+
+    承諾–揭示（commit–reveal）：開局只公開雜湊值，事後才公開 secret 與 salt。
+    salt 是 32 位隨機十六進位字串，讓別人無法用 5040 種秘密窮舉雜湊值反推出答案。"""
     return hashlib.sha256(f"{secret}:{salt}".encode("ascii")).hexdigest()
 
 
@@ -76,6 +95,7 @@ def encode(obj):
 
 
 def _reject_constant(name):
+    """json.loads 的 parse_constant 回呼：遇到 NaN、Infinity、-Infinity 一律拒絕（它們不是標準 JSON）。"""
     raise ValueError(f"不允許 {name}")
 
 
@@ -90,11 +110,19 @@ def num(x):
 
 
 def compute_ranking(entries):
-    """規範第 14 節的排名演算法。entries: [(player_id, status, out_turn)]"""
+    """規範第 14 節的排名演算法。entries: [(player_id, status, out_turn)]
+
+    回傳 [(player_id, status, out_turn, rank)]，規則：
+      * 類別優先：SURVIVOR（存活）> GUESSED（被猜中）> FORFEIT（棄權）。
+      * 同類別中，出局回合越晚越前面（存活者彼此同名次）。
+      * 排序鍵完全相同者並列同名次，名次 = 1 + 嚴格排在他前面的人數（競賽式排名 1, 1, 3…）。
+      * DQ（取消資格）者不參與排名，rank 為 None，放在最後。"""
     cat = {"SURVIVOR": 0, "GUESSED": 1, "FORFEIT": 2}
+    # 排序鍵：(類別, -出局回合)；越小越前面。存活者沒有出局回合，一律用 0。
     key = lambda e: (cat[e[1]], 0 if e[1] == "SURVIVOR" else -e[2])
     ranked = sorted((e for e in entries if e[1] != "DQ"), key=key)
     keys = [key(e) for e in ranked]
+    # 並列處理：名次 = 1 + 鍵值嚴格小於自己的人數
     rows = [(e[0], e[1], e[2], 1 + sum(k < key(e) for k in keys)) for e in ranked]
     return rows + [(e[0], e[1], e[2], None) for e in entries if e[1] == "DQ"]
 
@@ -103,13 +131,21 @@ def compute_ranking(entries):
 # 伺服器
 # ===========================================================================
 class ProtocolError(Exception):
+    """訊息處理函式發現違規時拋出；由 Server.on_line 統一轉成 ERROR 訊息送回客戶端。
+
+    code  ：規範第 15 節的錯誤碼（BAD_FIELD、NOT_YOUR_TURN、STALE_TURN…）
+    fatal ：True 時送完 ERROR 就斷線（例如 HELLO 不合法）；False 只累計錯誤次數。"""
+
     def __init__(self, code, message, fatal=False):
         super().__init__(message)
         self.code, self.message, self.fatal = code, message, fatal
 
 
 class Conn:
-    """一條 TCP 連線。"""
+    """一條 TCP 連線（伺服器端）。
+
+    負責「送訊息、送錯誤、關連線」三件事，並記錄這條連線的錯誤次數與聊天頻率。
+    一條連線在送出 HELLO、收到 WELCOME 之後才會綁定一位 Player。"""
 
     def __init__(self, server, reader, writer):
         self.server, self.reader, self.writer = server, reader, writer
@@ -123,9 +159,12 @@ class Conn:
 
     @property
     def peer(self):
+        """日誌中用來辨識對方：有 player_id 用 player_id，否則用 IP:埠。"""
         return self.pid or self.addr
 
     def send(self, msg):
+        """送出一則訊息並寫入日誌。
+        若對方一直不讀資料造成待送緩衝超過 MAX_BACKLOG，主動斷線，避免記憶體被慢速客戶端拖垮。"""
         if self.closed:
             return
         self.server.log("send", self.peer, msg)
@@ -138,6 +177,7 @@ class Conn:
             self.close()
 
     def error(self, code, message, fatal=False):
+        """送出 ERROR。致命錯誤立即斷線；非致命錯誤累計超過 MAX_ERRORS 次也會斷線（防止洗錯誤訊息）。"""
         self.send({"type": "ERROR", "code": code, "message": message, "fatal": fatal})
         if fatal:
             self.close()
@@ -148,6 +188,7 @@ class Conn:
             self.close()
 
     def close(self):
+        """關閉連線（可重複呼叫）。關閉後通知 Server，讓等待中的遊戲流程立刻重新檢查狀態。"""
         if self.closed:
             return
         self.closed = True
@@ -159,6 +200,11 @@ class Conn:
 
 
 class Player:
+    """一位玩家在一局中的狀態（伺服器端）。
+
+    伺服器不知道玩家的秘密，只保存承諾值、所有回報紀錄，以及「與所有回報都相容的秘密」集合 cands。
+    cands 變成空集合代表該玩家的回報互相矛盾（一定說謊），當回合就取消資格（DQ）。"""
+
     def __init__(self, pid, conn, name, team, kind):
         self.pid, self.conn, self.name, self.team, self.kind = pid, conn, name, team, kind
         self.commit = None
@@ -172,13 +218,25 @@ class Player:
 
     @property
     def connected(self):
+        """連線仍然存在。斷線的玩家在下一個檢查點會被判棄權（FORFEIT）。"""
         return self.conn is not None and not self.conn.closed
 
     def info(self):
+        """LOBBY / GAME_START 訊息中的玩家資訊。"""
         return {"id": self.pid, "name": self.name, "team": self.team, "kind": self.kind}
 
 
 class Server:
+    """BC/1.0 伺服器（asyncio）。
+
+    併發設計：
+      * asyncio.start_server 為每條連線開一個協程 handle()，負責讀取並切行。
+      * 遊戲流程 play() 是另一個協程，透過 wait_until() + asyncio.Event 等待
+        「所有人都送了／時間到」，不需要輪詢。
+      * 訊息處理函式 on_XXX() 都是同步函式，因此同一個 TCP 封包中的多則訊息會依序處理，
+        不會產生競爭（例如連送兩個 FEEDBACK，第二個一定回 DUPLICATE）。
+    階段 phase：LOBBY（大廳）→ COMMIT（承諾）→ PLAY（對局）→ END（終局揭示）→ OVER（結束）。"""
+
     def __init__(self, args):
         self.a = args
         self.conns = set()
@@ -192,6 +250,8 @@ class Server:
 
     # ---------------- 日誌 ----------------
     def log(self, direction, peer, msg=None, raw=None):
+        """把一筆收送紀錄寫進本局的 JSON Lines 日誌（規範 5.6 節）。
+        能解析的訊息存在 msg；無法解析的原始內容截斷成 200 字元存在 raw。"""
         if self.logf is None:
             return
         rec = {"ts": round(time.time(), 3), "dir": direction, "peer": peer}
@@ -207,15 +267,20 @@ class Server:
 
     # ---------------- 廣播 ----------------
     def broadcast(self, msg):
+        """送給所有已完成 HELLO 的連線（還沒 WELCOME 的連線收不到廣播）。"""
         for c in list(self.conns):
             if c.pid is not None:
                 c.send(msg)
 
     def notify(self):
+        """狀態改變（收到 COMMIT／GUESS／FEEDBACK／REVEAL、有人斷線…）時呼叫，喚醒 wait_until()。"""
         self.changed.set()
 
     async def wait_until(self, pred, timeout=None):
-        """等到 pred() 成立或逾時；回傳 pred() 最後的結果。"""
+        """等到 pred() 成立或逾時；回傳 pred() 最後的結果。
+
+        每次被 notify() 喚醒就重新檢查條件，條件不成立再繼續等剩下的時間。
+        timeout 為 None 表示無限等待（例如大廳等人）。"""
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
         while not pred():
@@ -231,14 +296,19 @@ class Server:
 
     # ---------------- 連線處理 ----------------
     async def handle(self, reader, writer):
+        """一條連線的讀取協程。
+
+        TCP 是位元組串流，一次 read() 可能收到半行或好幾行（分段／黏包），
+        所以自行累積在 buf 中，以 LF 切出完整的一行再交給 on_line()。
+        也處理 CRLF 結尾、空行，以及超過 MAX_LINE 的超長行（送 LINE_TOO_LONG 並斷線）。"""
         c = Conn(self, reader, writer)
         if len(self.conns) >= MAX_CONNS:
             writer.close()
             return
         self.conns.add(c)
         loop = asyncio.get_running_loop()
-        timer = loop.call_later(HELLO_TIMEOUT, self._hello_timeout, c)
-        buf = b""
+        timer = loop.call_later(HELLO_TIMEOUT, self._hello_timeout, c)   # 10 秒內必須送 HELLO
+        buf = b""                                                         # 尚未切成完整一行的資料
         try:
             while not c.closed:
                 data = await reader.read(65536)
@@ -248,7 +318,7 @@ class Server:
                 while not c.closed:
                     i = buf.find(b"\n")
                     if i < 0:
-                        if len(buf) > MAX_LINE:
+                        if len(buf) > MAX_LINE:              # 還沒看到 LF 就已超過上限：不必再等
                             self.log("recv", c.peer, raw=buf[:200].decode("utf-8", "replace"))
                             c.error("LINE_TOO_LONG", "單行超過 4096 位元組", fatal=True)
                         break
@@ -261,7 +331,7 @@ class Server:
                         break
                     if line.strip():
                         self.on_line(c, line)
-                await self._drain(c)
+                await self._drain(c)                    # 等待送出緩衝清空（背壓）
         except (ConnectionError, OSError):
             pass
         finally:
@@ -269,16 +339,20 @@ class Server:
             c.close()
 
     async def _drain(self, c):
+        """等待這條連線的寫入緩衝送出；對方已斷線就關閉連線。"""
         try:
             await c.writer.drain()
         except (ConnectionError, OSError, RuntimeError):
             c.close()
 
     def _hello_timeout(self, c):
+        """HELLO 計時器到期：仍未完成 HELLO 的連線以 TIMEOUT 斷線，避免閒置連線占用名額。"""
         if c.pid is None and not c.closed:
             c.error("TIMEOUT", "連線後 10 秒內未送出 HELLO", fatal=True)
 
     def on_disconnect(self, c):
+        """連線關閉後的清理。大廳中離開的玩家直接移除並更新 LOBBY；
+        對局中斷線的玩家保留在名單上，由遊戲流程在逾時檢查時判為棄權。"""
         self.conns.discard(c)
         p = c.player
         if p is not None and self.phase == "LOBBY":
@@ -289,6 +363,10 @@ class Server:
 
     # ---------------- 訊息分派（同步執行，同一批收到的訊息依序處理） ----------------
     def on_line(self, c, line):
+        """處理完整的一行：解析 JSON → 檢查 type → 依名稱分派給 on_<TYPE>()。
+
+        例如 type 為 "GUESS" 就呼叫 self.on_GUESS(c, msg)。type 必須是大寫英文與底線，
+        避免客戶端用 "__init__" 之類的名稱呼叫到不該呼叫的方法。"""
         try:
             msg = decode(line)
         except (ValueError, UnicodeDecodeError, RecursionError):      # 含 [[[[...]]]] 這種過深的巢狀
@@ -317,13 +395,17 @@ class Server:
 
     @staticmethod
     def need(msg, field, kind, fatal=False):
+        """取出必要欄位並檢查型別（"str" 或 "int"）；缺少或型別錯誤時拋出 BAD_FIELD。"""
         v = msg.get(field)
         ok = {"str": isinstance(v, str), "int": is_int(v)}[kind]
         if not ok:
             raise ProtocolError("BAD_FIELD", f"欄位 {field} 缺少或型別錯誤", fatal)
         return v
 
+    # ---------------- 各種訊息的處理函式（客戶端 → 伺服器） ----------------
     def on_HELLO(self, c, m):
+        """HELLO：加入大廳。檢查順序依規範：欄位型別 → 協定版本 → 名稱／組別／種類 → 房間狀態。
+        HELLO 的錯誤都是致命錯誤（送 ERROR 後斷線）。成功則配發 player_id（p1、p2…）並回 WELCOME。"""
         if c.pid is not None:
             raise ProtocolError("UNEXPECTED", "已經送過 HELLO")
         proto = self.need(m, "protocol", "str", True)
@@ -332,6 +414,7 @@ class Server:
         kind = self.need(m, "kind", "str", True)
         if "software" in m and not isinstance(m["software"], str):
             raise ProtocolError("BAD_FIELD", "欄位 software 型別錯誤", True)
+        # 同一主版本（BC/1.x）視為相容；其他主版本回 VERSION_UNSUPPORTED，格式不對回 INVALID_VALUE
         if not re.fullmatch(r"BC/1\.[0-9]+", proto):
             if re.fullmatch(r"BC/[0-9]+\.[0-9]+", proto):
                 raise ProtocolError("VERSION_UNSUPPORTED", f"不支援 {proto}，本伺服器使用 {PROTOCOL}", True)
@@ -359,22 +442,27 @@ class Server:
         self.notify()
 
     def broadcast_lobby(self):
+        """大廳成員有變動時廣播 LOBBY（目前成員、最少／最多人數）。"""
         self.broadcast({"type": "LOBBY", "players": [p.info() for p in self.players.values()],
                         "min_players": 2, "max_players": self.a.players})
 
     def on_PING(self, c, m):
+        """PING：心跳檢查，回 PONG；有 nonce 就原樣帶回，讓對方能對應是哪一次 PING。"""
         reply = {"type": "PONG"}
         if "nonce" in m:
             reply["nonce"] = m["nonce"]
         c.send(reply)
 
     def on_PONG(self, c, m):
+        """PONG：本伺服器不主動送 PING，收到 PONG 直接忽略。"""
         pass
 
     def on_BYE(self, c, m):
+        """BYE：客戶端主動離開，關閉連線。"""
         c.close()
 
     def on_CHAT(self, c, m):
+        """CHAT：聊天，長度 1–200 字元，每條連線 3 秒內最多 5 則（滑動視窗限流），通過後廣播給所有人。"""
         text = self.need(m, "text", "str")
         if not 1 <= len(text) <= 200:
             raise ProtocolError("INVALID_VALUE", "聊天內容須為 1–200 個字元")
@@ -386,12 +474,14 @@ class Server:
         self.broadcast({"type": "CHAT", "from": c.pid, "text": text})
 
     def in_game(self, c):
+        """確認這條連線的玩家有參加本局（大廳中晚到或承諾逾時被移出的人不能喊數、回報）。"""
         p = c.player
         if p is None or p.pid not in self.order_ids:
             raise ProtocolError("UNEXPECTED", "你不在本局中")
         return p
 
     def on_COMMIT(self, c, m):
+        """COMMIT：承諾階段送出 SHA-256 承諾值（64 位小寫十六進位），每人只能送一次。"""
         commit = self.need(m, "commit", "str")
         if self.phase != "COMMIT":
             raise ProtocolError("UNEXPECTED", "現在不是承諾階段")
@@ -404,6 +494,8 @@ class Server:
         self.notify()
 
     def on_GUESS(self, c, m):
+        """GUESS：輪到的人喊數。依序檢查：階段 → 是否在本局 → turn_id 是否為本回合（STALE_TURN）
+        → 是否輪到他（NOT_YOUR_TURN）→ 是否已喊過 → 數字是否合法。全部通過才記下並喚醒遊戲流程。"""
         tid = self.need(m, "turn_id", "int")
         guess = self.need(m, "guess", "str")
         if self.phase != "PLAY" or self.turn is None:
@@ -421,6 +513,9 @@ class Server:
         self.notify()
 
     def on_FEEDBACK(self, c, m):
+        """FEEDBACK：被猜者回報 xAyB。只有本回合的 responders 能回報，每人一次。
+        a、b 必須是可能出現的結果：0 ≤ a, b ≤ 4、a + b ≤ 4，且 3A1B 不可能出現（3 個位置對，第 4 個數字必在剩下位置）。
+        誠實與否在這裡無法判斷，留給 play_turn() 的候選集合檢查與揭示時的逐筆重算。"""
         tid = self.need(m, "turn_id", "int")
         a = self.need(m, "a", "int")
         b = self.need(m, "b", "int")
@@ -439,6 +534,7 @@ class Server:
         self.notify()
 
     def on_REVEAL(self, c, m):
+        """REVEAL：伺服器送出 REVEAL_REQUEST 後，玩家公開 secret 與 salt；沒被要求或重複送出都會回錯誤。"""
         secret = self.need(m, "secret", "str")
         salt = self.need(m, "salt", "str")
         p = c.player
@@ -454,6 +550,8 @@ class Server:
 
     # ---------------- 一局的流程 ----------------
     async def run_game(self, index):
+        """準備並進行第 index 局：重設狀態、開日誌檔、啟動 --bots 指定的 AI 子行程，再交給 play()。
+        不論本局正常結束或發生例外，最後都會關閉所有連線、日誌檔並回收 AI 子行程。"""
         self.phase = "LOBBY"
         self.players = {}               # pid -> Player（大廳成員）
         self.order_ids = []
@@ -481,6 +579,8 @@ class Server:
                     await proc.wait()
 
     async def spawn_bots(self):
+        """以子行程啟動 K 個 AI（python bc.py ai --name BOT-i --quiet）。
+        伺服器監聽 0.0.0.0 時，AI 改連 127.0.0.1。"""
         host = "127.0.0.1" if self.a.host in ("0.0.0.0", "", "::") else self.a.host
         procs = []
         for i in range(1, self.a.bots + 1):
@@ -491,6 +591,12 @@ class Server:
         return procs
 
     async def play(self):
+        """一局的完整流程（規範第 10、12 節）：
+
+          大廳 ─人數到齊─▶ GAME_START ─▶ 承諾階段（COMMIT）─▶ COMMITS
+              ─▶ 回合迴圈（TURN → GUESS → GUESS_MADE → FEEDBACK → TURN_RESULT）
+              ─▶ 終局揭示（REVEAL_REQUEST → REVEAL → REVEALED）─▶ GAME_OVER（含排名）
+        """
         a = self.a
         # ---- 大廳：人數到齊（或管理者輸入 start 且至少 2 人）就開局
         await self.wait_until(lambda: len(self.players) >= a.players
@@ -533,6 +639,7 @@ class Server:
                 reason = "MAX_TURNS"
                 break
             turn_id += 1
+            # 從上一位喊數者的下一位開始，依開局順序繞圈找第一個仍存活的玩家
             for k in range(1, len(order) + 1):           # 依順序找下一位存活者
                 g = order[(last + k) % len(order)]
                 if g.status == "ALIVE":
@@ -559,6 +666,13 @@ class Server:
                      f"{self.players[r['player']].name} {r['status']}")
 
     async def play_turn(self, turn_id, g, alive):
+        """進行一個回合：g 是本回合的喊數者，alive 是回合開始時的存活者。
+
+        1. 廣播 TURN，等 g 在 guess_timeout 內喊數；逾時就跳過，連續 max_skips 次或已斷線則棄權。
+        2. 有喊數就廣播 GUESS_MADE，等其他存活者在 feedback_timeout 內回報；沒回報者判棄權。
+        3. 用每筆回報縮小該玩家的候選集合（公開一致性檢查）：
+           集合變空 → 回報必定互相矛盾，當回合取消資格（DQ）；回報 4A → 被猜中出局（GUESSED）。
+        4. 廣播 TURN_RESULT；被猜中者立即被要求揭示，驗證他之前的回報都是誠實的。"""
         a = self.a
         self.turn = {"turn_id": turn_id, "guesser": g.pid, "guess": None, "responders": [], "feedback": {}}
         self.broadcast({"type": "TURN", "turn_id": turn_id, "guesser": g.pid, "alive": [p.pid for p in alive]})
@@ -567,6 +681,7 @@ class Server:
         results, eliminated, forfeited, disqualified = [], [], [], []
 
         def forfeit(p):
+            """把玩家標記為本回合棄權。"""
             p.status, p.out_turn = "FORFEIT", turn_id
             forfeited.append(p.pid)
 
@@ -612,6 +727,13 @@ class Server:
             await self.request_reveal([self.players[pid] for pid in eliminated], "ELIMINATED")
 
     async def request_reveal(self, group, reason):
+        """要求 group 中的玩家揭示秘密，並逐一驗證（規範第 3、14 節）：
+
+          NO_REVEAL    ：逾時或斷線，沒有揭示
+          BAD_COMMIT   ：SHA-256(secret:salt) 與開局的承諾值不符（中途換了秘密）
+          INCONSISTENT ：用揭示的秘密重算，至少有一筆過去的回報不正確（說謊），bad_turns 列出是哪幾回合
+          OK           ：全部相符
+        非 OK 的玩家一律取消資格（DQ）。驗證結果以 REVEALED 廣播，讓所有人都能自行再驗證一次。"""
         for p in group:
             p.reveal_wanted = True
             if p.connected:
@@ -648,6 +770,7 @@ class Server:
         self.notify()
 
     async def main(self):
+        """伺服器進入點：開始監聽、啟動讀取管理者指令的執行緒，然後連續進行 --games 局（0 為不限）。"""
         try:
             # Windows 的 SO_REUSEADDR 會允許與其他程式共用同一個埠（埠號被占用也不報錯），所以只在非 Windows 啟用
             srv = await asyncio.start_server(self.handle, self.a.host, self.a.port,
@@ -669,12 +792,19 @@ class Server:
 # 客戶端共用：一條連線、送收一行 JSON
 # ===========================================================================
 class Link:
+    """客戶端（AI 與人類共用）的一條連線：阻塞式 socket，一次送／收一行 JSON。
+
+    makefile() 包成文字檔物件後，readline() 會自動處理 TCP 分段與黏包。
+    人類客戶端有兩個執行緒會同時送訊息（鍵盤與收訊執行緒回 PONG／FEEDBACK），所以送出時加鎖，
+    確保兩則訊息的位元組不會交錯在同一行。"""
+
     def __init__(self, host, port):
         self.sock = socket.create_connection((host, port))
         self.rf = self.sock.makefile("r", encoding="utf-8", newline="\n")
         self.lock = threading.Lock()
 
     def send(self, msg):
+        """送出一則訊息（執行緒安全）；對方已斷線時靜默忽略，由 recv() 回傳 None 來結束。"""
         with self.lock:
             try:
                 self.sock.sendall(encode(msg))
@@ -682,7 +812,8 @@ class Link:
                 pass
 
     def recv(self):
-        """讀一則訊息；連線關閉回傳 None。"""
+        """讀一則訊息；連線關閉回傳 None。
+        無法解析的行、或不是 JSON 物件的行直接略過，不讓伺服器的怪訊息打斷客戶端。"""
         while True:
             try:
                 line = self.rf.readline()
@@ -705,6 +836,7 @@ class Link:
 
 
 def hello(link, name, team, kind):
+    """送出 HELLO（連線後第一則訊息）。kind 為 "human" 或 "ai"。"""
     link.send({"type": "HELLO", "protocol": PROTOCOL, "name": name, "team": team, "kind": kind,
                "software": SOFTWARE})
 
@@ -712,6 +844,8 @@ def hello(link, name, team, kind):
 # ===========================================================================
 # AI 代理人
 # ===========================================================================
+# 每個數字字串對應一個 10 位元遮罩（含有數字 d 就把第 d 位設為 1），
+# 兩個遮罩做 AND 後數 1 的個數 = 共同數字個數 = A + B，比 set 交集快很多。
 DIGIT_MASK = {s: sum(1 << int(c) for c in s) for s in ALL_NUMBERS}
 
 
@@ -741,17 +875,19 @@ def rank_guesses(S, deadline, candidates_only=False):
     先評估候選本身，再評估非候選；同分時偏好候選（有機會直接 4A）與最大組較小者。"""
     if len(S) <= 2:
         return [((len(S), True, -1), g) for g in S]
+    # 候選太多時抽樣估計分組數，讓搜尋能在時限內完成
     sample = S if len(S) <= 600 else random.sample(S, 600)
     in_S = set(S)
     pool = S if len(S) <= 400 else random.sample(S, 400)
     others = [] if candidates_only else random.sample(ALL_NUMBERS, len(ALL_NUMBERS))
     ranked = []
     for i, g in enumerate(itertools.chain(pool, others)):
+        # 至少評估 20 個，之後時間一到就停止（任何時刻都有可用的答案，這是 anytime 演算法）
         if i >= 20 and time.monotonic() > deadline:
             break
         if i >= len(pool) and g in in_S:
             continue
-        counts = {}
+        counts = {}                                        # 回報結果 → 這種結果下還剩幾個候選
         for s in sample:
             k = fast_score(g, s)
             counts[k] = counts.get(k, 0) + 1
@@ -763,6 +899,7 @@ def rank_guesses(S, deadline, candidates_only=False):
 
 
 def best_guess(S, deadline, candidates_only=False):
+    """rank_guesses() 的第一名（人類客戶端的 /hint 也用這個）。"""
     return rank_guesses(S, deadline, candidates_only)[0][1]
 
 
@@ -813,7 +950,9 @@ LLM_TEMPERATURE = 0.2         # 低溫度：讓同樣的局面得到穩定的選
 
 
 class LLMGuesser:
-    """透過 OpenAI 相容 API（POST {base_url}/chat/completions）產生喊數，只用標準函式庫 urllib。
+    """LLM 猜測器。
+
+    透過 OpenAI 相容 API（POST {base_url}/chat/completions）產生喊數，只用標準函式庫 urllib。
     可接 Ollama（預設 http://localhost:11434/v1）、LM Studio、vLLM、llama.cpp server 等。
     任何失敗都回傳 (None, 原因)，由呼叫端退回演算法。"""
 
@@ -836,6 +975,7 @@ class LLMGuesser:
             self.status = f"不支援的 LLM provider {provider}，改用演算法"
 
     def _request(self, prompt, timeout):
+        """送出一次 chat/completions 請求並回傳解析後的 JSON（失敗時直接拋出例外，由 _call 處理）。"""
         body = {"model": self.model, "temperature": self.temperature, "stream": False,
                 "messages": [{"role": "system", "content": LLM_SYSTEM_PROMPT},
                              {"role": "user", "content": prompt}]}
@@ -869,7 +1009,10 @@ class LLMGuesser:
             return None, "bad_response"
 
     def ask(self, state, timeout):
-        """在 timeout 秒（牆鐘時間）內取得 LLM 的喊數；回傳 (guess 或 None, 理由或失敗原因)。"""
+        """在 timeout 秒（牆鐘時間）內取得 LLM 的喊數；回傳 (guess 或 None, 理由或失敗原因)。
+
+        urlopen 的 timeout 只限制「單次讀取」，伺服器慢慢吐資料時總時間仍可能超過，
+        所以把請求放到背景執行緒，主執行緒最多只等 timeout 秒，確保不會錯過喊數時限。"""
         if not self.enabled:
             return None, "disabled"
         box = {}
@@ -932,6 +1075,7 @@ class AI:
        承諾、回報、揭示永遠由本機計算，LLM 完全接觸不到自己的秘密。"""
 
     def __init__(self, args):
+        """args 為命令列參數（已由 resolve_llm_settings 合併設定檔）。"""
         self.a = args
         self.llm = LLMGuesser(args.llm, args.llm_base_url, args.llm_model, args.llm_key_env, self.log,
                               args.llm_temperature)
@@ -939,6 +1083,7 @@ class AI:
         self.reset()
 
     def reset(self):
+        """每局開始前重設狀態，並重新產生秘密與鹽值（每局都不同）。"""
         self.me = None
         self.secret = secrets.choice(ALL_NUMBERS)
         self.salt = secrets.token_hex(16)
@@ -955,8 +1100,13 @@ class AI:
             print(text, flush=True)
 
     def choose(self, alive):
+        """決定這一回合要喊的數字（AI 的核心決策）。
+
+        步驟：選目標（候選最少的對手）→ 特殊情況直接回答（≤ 2 個候選、第一手、開局表）
+        → 限時 most-parts 搜尋 → 若啟用 LLM，把局面交給 LLM 選擇並檢查品質，不合格就用搜尋結果。
+        演算法搜尋最多用 guess_timeout 的 30%（上限 2 秒），LLM 最多用到 60%，保證不會逾時。"""
         start = time.monotonic()
-        budget = max(0.15, min(2.0, self.guess_timeout * 0.3))
+        budget = max(0.15, min(2.0, self.guess_timeout * 0.3))     # 演算法搜尋的時間預算（秒）
         opp = [p for p in alive if p != self.me and self.cands.get(p)]
         if not opp:
             return secrets.choice(ALL_NUMBERS)
@@ -966,7 +1116,7 @@ class AI:
             return S[0]                               # 幾乎確定答案，不需要 LLM
         if not H:
             return secrets.choice(ALL_NUMBERS)        # 第一手：所有數字對稱，隨機即可
-        danger = len(self.mine) <= 2
+        danger = len(self.mine) <= 2                 # 別人眼中我只剩 ≤ 2 種可能：下一輪很可能被猜中
         book = book_move(*H[0]) if len(H) == 1 and not danger else None
         if book and not self.llm.enabled:
             return book
@@ -996,6 +1146,7 @@ class AI:
         return g
 
     def count(self, key):
+        """統計本局每一手的來源（llm 或 fallback:原因），局末印出。"""
         self.stats[key] = self.stats.get(key, 0) + 1
 
     def llm_options(self, ranked, book, target, opp):
@@ -1040,6 +1191,9 @@ class AI:
         return False, f"只分成 {parts} 組，最佳選項有 {best} 組"
 
     def on_result(self, m):
+        """處理 TURN_RESULT：用每一位回報者的 xAyB 過濾他的候選集合（不論是誰喊的數都能利用）。
+        自己的回報則用來更新 self.mine（別人眼中我還剩幾種可能），作為危險模式的依據。
+        出局、棄權、取消資格的玩家從候選表移除，不再當作目標。"""
         guess = m.get("guess")
         if not valid_number(guess):
             return
@@ -1066,6 +1220,8 @@ class AI:
             self.log(f"警告：{pid} 的揭示自行驗證結果與伺服器判定（{m.get('verdict')}）不一致")
 
     def handle(self, link, m):
+        """AI 的協定狀態機：依伺服器訊息的 type 做出回應。
+        回傳 "GAME_OVER"、致命錯誤碼，或 None（繼續等下一則訊息）。"""
         t = m.get("type")
         if t == "WELCOME":
             self.me = m.get("player_id")
@@ -1090,7 +1246,7 @@ class AI:
             link.send({"type": "GUESS", "turn_id": m["turn_id"], "guess": g})
             self.log(f"第 {m['turn_id']} 回合喊 {g}")
         elif t == "GUESS_MADE" and self.me in m.get("responders", []) and valid_number(m.get("guess")):
-            a, b = score(m["guess"], self.secret)
+            a, b = score(m["guess"], self.secret)        # 一律誠實回報（說謊會在揭示時被抓到並 DQ）
             link.send({"type": "FEEDBACK", "turn_id": m.get("turn_id"), "a": a, "b": b})
         elif t == "TURN_RESULT":
             self.on_result(m)
@@ -1136,6 +1292,8 @@ class AI:
         return outcome
 
     def run(self):
+        """連續參加 --games 局。連不上伺服器時每秒重試，最多 30 次；
+        遇到 NAME_TAKEN 這類重試也沒用的錯誤就結束，GAME_IN_PROGRESS 則稍後再試。"""
         played, fails = 0, 0
         while self.a.games == 0 or played < self.a.games:
             try:
@@ -1163,6 +1321,14 @@ class AI:
 # 人類玩家客戶端：背景執行緒收訊息，主執行緒讀鍵盤
 # ===========================================================================
 class Human:
+    """人類玩家客戶端。
+
+    兩個執行緒：
+      * 收訊執行緒 receiver()：持續讀伺服器訊息，自動送出 COMMIT、FEEDBACK、REVEAL、PONG，
+        所以玩家停在 input() 打字時，仍能即時回應心跳與回報，不會因此逾時。
+      * 主執行緒 run()：讀鍵盤，處理喊數與 /chat、/status、/hint 等指令。
+    兩邊共用的狀態以 self.lock 保護。秘密與鹽值只存在本機記憶體，回報由程式依秘密自動計算，保證誠實。"""
+
     HELP = ("指令：輸入 4 個不同數字喊數（輪到你時）；/secret 1234 開局前設定秘密；/chat 訊息 聊天；\n"
             "      /status 存活玩家與剩餘可能數；/history 所有喊數紀錄；/hint 建議喊數；/quit 離開；/help 說明")
 
@@ -1184,9 +1350,11 @@ class Human:
         self.rules = {}
 
     def name(self, pid):
+        """把 player_id 顯示成「名稱(p1)」。"""
         return f"{self.names.get(pid, pid)}({pid})"
 
     def receiver(self, link):
+        """收訊執行緒：逐則交給 show() 處理；連線關閉時設定 done，讓主執行緒結束。"""
         while True:
             m = link.recv()
             if m is None:
@@ -1200,6 +1368,8 @@ class Human:
         self.done.set()
 
     def show(self, link, m):
+        """依訊息類型顯示給玩家看，並自動完成協定規定的回應（COMMIT、FEEDBACK、REVEAL、PONG）。
+        也會像 AI 一樣維護每位玩家的候選集合，並在別人揭示時自行驗證承諾值與回報。"""
         t = m.get("type")
         if t == "WELCOME":
             self.me = m["player_id"]
@@ -1290,6 +1460,7 @@ class Human:
         sys.stdout.flush()
 
     def status(self):
+        """/status：列出每位玩家是否存活，以及依公開結果還剩幾種可能。"""
         if not self.order:
             print("遊戲尚未開始。")
             return
@@ -1299,6 +1470,7 @@ class Human:
                   + ("（你自己）" if p == self.me else ""))
 
     def show_history(self):
+        """/history：列出所有回合的喊數與各家回報。"""
         if not self.records:
             print("還沒有喊數紀錄。")
         for tid, g, guess, res in self.records:
@@ -1306,6 +1478,7 @@ class Human:
             print(f"  第 {tid} 回合 {self.names.get(g, g)} 喊 {guess or '-'}：{detail}")
 
     def hint(self):
+        """/hint：用 AI 的搜尋演算法，針對候選最少的對手給出建議喊數。"""
         opp = [p for p in self.alive if p != self.me and self.cands.get(p)]
         if not opp:
             print("目前沒有可以建議的對象。")
@@ -1351,6 +1524,7 @@ class Human:
         return True
 
     def run(self):
+        """主執行緒：連線、啟動收訊執行緒、送 HELLO，之後一直讀鍵盤直到離開或連線關閉。"""
         link = Link(self.a.host, self.a.port)
         threading.Thread(target=self.receiver, args=(link,), daemon=True).start()
         hello(link, self.a.name, self.a.team, "human")
@@ -1377,6 +1551,7 @@ class Human:
 # 命令列
 # ===========================================================================
 def positive(x):
+    """argparse 的型別檢查：必須是大於 0 的數字（用於各種逾時秒數）。"""
     v = float(x)
     if v <= 0:
         raise argparse.ArgumentTypeError("必須大於 0")
@@ -1453,6 +1628,7 @@ def resolve_llm_settings(a):
 
 
 def parse_args(argv=None):
+    """解析命令列參數（server / client / ai 三個子命令），並檢查參數範圍。"""
     ap = argparse.ArgumentParser(description="BC/1.0 多人幾A幾B網路對戰")
     sub = ap.add_subparsers(dest="mode", required=True)
 
@@ -1517,6 +1693,7 @@ def parse_args(argv=None):
 
 
 def main():
+    """程式進入點：依子命令啟動伺服器、AI 代理人或人類客戶端。"""
     a = parse_args()
     for stream in (sys.stdout, sys.stderr):     # Windows 主控台預設 cp950，名稱含特殊字元時避免當掉
         try:
