@@ -1,0 +1,19 @@
+{
+ "games_requested": 100,
+ "games_logged": 100,
+ "players": 2,
+ "timeout": 1.5,
+ "elapsed_s": 50.67131280899048,
+ "reasons": {
+  "LAST_PLAYER": 100
+ },
+ "mean_turns": 9.08,
+ "skipped": 0,
+ "forfeited": 0,
+ "disqualified": 0,
+ "errors": 0,
+ "reveals": 200,
+ "reveal_ok": 200,
+ "_seconds": 50.70281219482422,
+ "_seed": 1
+}

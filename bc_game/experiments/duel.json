@@ -1,0 +1,83 @@
+{
+ "results": {
+  "v1": {
+   "games": 400,
+   "current_wins": 204,
+   "first_mover_wins": 260,
+   "ci95": [
+    0.4611481516482723,
+    0.558661595539734
+   ],
+   "p_value": 0.6891565167793516,
+   "mean_turns": 9.03
+  },
+  "nobook": {
+   "games": 400,
+   "current_wins": 204,
+   "first_mover_wins": 258,
+   "ci95": [
+    0.4611481516482723,
+    0.558661595539734
+   ],
+   "p_value": 0.6891565167793516,
+   "mean_turns": 9.03
+  },
+  "nodanger": {
+   "games": 400,
+   "current_wins": 191,
+   "first_mover_wins": 279,
+   "ci95": [
+    0.4289965818287492,
+    0.5264314869982364
+   ],
+   "p_value": 0.368120250693519,
+   "mean_turns": 9.0075
+  },
+  "random": {
+   "games": 400,
+   "current_wins": 207,
+   "first_mover_wins": 267,
+   "ci95": [
+    0.4685967396420818,
+    0.5660703179369293
+   ],
+   "p_value": 0.4839273044461461,
+   "mean_turns": 9.0925
+  },
+  "first": {
+   "games": 400,
+   "current_wins": 251,
+   "first_mover_wins": 261,
+   "ci95": [
+    0.5791173246752144,
+    0.673456951971867
+   ],
+   "p_value": 3.3965348142952075e-07,
+   "mean_turns": 9.2375
+  },
+  "infosum": {
+   "games": 400,
+   "current_wins": 220,
+   "first_mover_wins": 286,
+   "ci95": [
+    0.5010000980193108,
+    0.5980486379207213
+   ],
+   "p_value": 0.04550026389635844,
+   "mean_turns": 9.03
+  },
+  "current": {
+   "games": 400,
+   "current_wins": 201,
+   "first_mover_wins": 269,
+   "ci95": [
+    0.4537104387832728,
+    0.5512419980137288
+   ],
+   "p_value": 0.920344325445942,
+   "mean_turns": 9.0775
+  }
+ },
+ "_seconds": 329.1323211193085,
+ "_seed": 1
+}
